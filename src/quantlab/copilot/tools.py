@@ -17,6 +17,8 @@ Design rules (see docs/copilot.md):
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import hashlib
 import json
@@ -67,8 +69,34 @@ class ToolError(ValueError):
 # ----------------------------------------------------------------------------- datasets
 
 
-@functools.lru_cache(maxsize=4)
+_SESSION: contextvars.ContextVar[MarketData | None] = contextvars.ContextVar(
+    "session_dataset", default=None
+)
+
+
+@contextlib.contextmanager
+def session_dataset(data: MarketData):
+    """Inside this block, dataset "session" means ``data``: prices a person already loaded.
+
+    Held per thread, so two dashboard sessions never see each other's prices. The MCP server
+    never enters it, so there "session" is refused like any other unknown name.
+    """
+    token = _SESSION.set(data)
+    try:
+        yield
+    finally:
+        _SESSION.reset(token)
+
+
 def _dataset(name: str) -> MarketData:
+    data = _SESSION.get()
+    if name == "session" and data is not None:
+        return data
+    return _named_dataset(name)
+
+
+@functools.lru_cache(maxsize=4)
+def _named_dataset(name: str) -> MarketData:
     if name == "synthetic":
         return SyntheticProvider(seed=7).fetch(SYNTHETIC, "2005-01-01", "2024-12-31")
     if name == "frozen":
