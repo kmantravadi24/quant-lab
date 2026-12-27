@@ -89,3 +89,76 @@ def test_u06_dates_are_checked_whole():
     window = ["2005-01-03 to 2024-12-31"]
     assert unverified("from 2005-01-03, or since 2005", window) == []
     assert unverified("from 2005-01-04", window) == ["2005-01-04"] and unverified("31", window) == ["31"]
+
+
+# ----------------------------------------------------------------- what the page shows
+
+
+@pytest.fixture
+def ui(monkeypatch):
+    pytest.importorskip("streamlit")
+    from fixtures.app import APP
+
+    monkeypatch.syspath_prepend(str(APP))
+    import components.assistant as module
+
+    return module
+
+
+def real(tool, **changes):
+    out = getattr(tools, tool)(**{**PLAN, "dataset": "synthetic", **changes})
+    assert out["ok"], out
+    return out
+
+
+def test_u07_model_text_cannot_become_maths_links_images_or_html(ui):
+    import re
+
+    assert ui.safe_text("from $500 to $100k") == r"from \$500 to \$100k"
+    for hostile in ("<img src=x onerror=1>", "![a](http://x.com/y.png)", "![a](//x.com/y.png)", "[a](https://x.com)",
+                    "see https://x.com/a?b=1", "www.x.com", "[a][1]\n\n[1]: http://x.com", r"\[a](//x.com)", r"\\<b>"):
+        out = ui.safe_text(hostile)
+        assert not re.search(r"https?:|www\.", out, re.I), out
+        # every character that could open markup has an odd run of backslashes before it
+        for m in re.finditer(r"(\\*)[<\[\]$]", out):
+            assert len(m[1]) % 2 == 1, out
+    assert ui.safe_text("**bold**\n\n- a\n- b") == "**bold**\n\n- a\n- b"
+
+
+def test_u08_headline_figures_come_straight_from_the_result(ui):
+    out = real("project_plan")
+    assert ui.headlines(out) == [("Reaches $100,000", "14.6%"), ("Ends above $100,000", "11.7%"),
+                                 ("Median outcome", "$74,737")]  # fmt: skip
+    no_goal = dict(ui.headlines(real("project_plan", goal=None)))
+    assert no_goal["Median outcome"] == "$74,737" and no_goal["Weak case (5th percentile)"] == "$50,051"
+    assert all("today's money" in k for k, _ in ui.headlines(real("project_plan", goal_in_todays_money=True))[:2])
+
+
+def test_u09_headlines_for_the_other_tools(ui):
+    compared = real("compare_plan_variants", variants={"$800": {"contribution": 800}})
+    got = dict(ui.headlines(compared))
+    assert got["Original plan: ends above $100,000"] == "11.7%"
+    chance = compared["result"]["$800"]["summary"]["goal"]["p_hold"]
+    assert got["$800: ends above $100,000"] == f"{chance:.1%}" and "$800: median outcome" in got
+    needed = tools.contribution_needed(dataset="synthetic", weights=PLAN["weights"], goal=100_000.0, probability=0.75)
+    assert ui.headlines(needed) == [("Contribution needed (75% chance)", "$785 a month")]
+    spread = real("model_sensitivity")
+    lo, hi = spread["result"]["p_hold_goal_range"]
+    assert ui.headlines(spread) == [("Lowest chance across models", f"{lo:.1%}"), ("Highest chance across models", f"{hi:.1%}")]
+    assert ui.headlines(tools.methodology(topic="limitations")) == []
+
+
+def test_u10_inputs_line_states_what_was_calculated(ui):
+    line = ui.inputs_line(real("project_plan", annual_fee=0.01, weights={"SYN1": 0.6, "SYN2": 0.3}))
+    for part in ("60% SYN1", "30% SYN2", "10% cash", "$500 a month", "10 years", "1% yearly fee"):
+        assert part in line, line
+    line = ui.inputs_line(real("compare_plan_variants", variants={"more": {"contribution": 800}}))
+    assert "more: contribution 800" in line
+    assert ui.inputs_line(tools.methodology(topic="limitations")) == ""
+
+
+def test_u11_a_goal_beyond_the_search_is_not_shown_as_an_answer(ui):
+    """The library says when no contribution in its range is enough; the page must not hide that."""
+    needed = tools.contribution_needed(dataset="synthetic", weights=PLAN["weights"], goal=100_000.0, probability=0.75)
+    needed["result"]["simulated"]["bracketed"] = False
+    assert ui.headlines(needed) == [("Contribution needed (75% chance)", "Not found")]

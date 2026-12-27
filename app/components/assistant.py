@@ -1,0 +1,86 @@
+"""Ask Quant Lab: how an answer is shown. Figures come from tool results, never from the model."""
+
+from __future__ import annotations
+
+import re
+
+_WEB = re.compile(r"(?:https?:|ftp:|www\.)\S*", re.I)
+_EVERY = {"M": "month", "Q": "quarter", "A": "year"}
+
+
+def safe_text(text: str) -> str:
+    """Model text as plain Markdown: bold and lists work; links, images, HTML and maths do not.
+
+    Without this an answer could load a picture from the internet, and "$500 to $100k" would be
+    typeset as a formula.
+    """
+    text = _WEB.sub("(web address removed)", text).replace("`", "'")
+    return re.sub(r"([\\<>\[\]$])", r"\\\1", text)
+
+
+def _money(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{'-' if round(value) < 0 else ''}${abs(value):,.0f}"
+
+
+def _goal(summary: dict, prefix: str = "") -> list[tuple[str, str]]:
+    goal = summary.get("goal")
+    if not goal:
+        return []
+    amount = _money(goal["goal"]) + (" (today's money)" if goal["real"] else "")
+    names = ("Reaches", "Ends above") if not prefix else (f"{prefix}reaches", f"{prefix}ends above")
+    return [(f"{names[0]} {amount}", f"{goal['p_reach']:.1%}"),
+            (f"{names[1]} {amount}", f"{goal['p_hold']:.1%}")]  # fmt: skip
+
+
+def headlines(result: dict) -> list[tuple[str, str]]:
+    """(label, value) pairs for the figures that answer the question, read from the tool result."""
+    tool, body = result["tool"], result["result"]
+    if tool == "project_plan":
+        s = body["summary"]
+        rows = [*_goal(s), ("Median outcome", _money(s["median_terminal"]))]
+        if not s.get("goal"):
+            rows += [("Weak case (5th percentile)", _money(s["p5_terminal"])),
+                     ("Strong case (95th percentile)", _money(s["p95_terminal"]))]  # fmt: skip
+        return rows
+    if tool == "compare_plan_variants":
+        rows = []
+        for name, plan in body.items():
+            prefix = "Original plan: " if name == "base" else f"{name}: "
+            rows += [(f"{prefix}median outcome", _money(plan["summary"]["median_terminal"])),
+                     *_goal(plan["summary"], prefix)[1:]]  # fmt: skip
+        return rows
+    if tool == "contribution_needed":
+        found = body["simulated"]
+        every = _EVERY[result["call"].get("frequency", "M")]
+        amount = f"{_money(found['contribution'])} a {every}" if found["bracketed"] else "Not found"
+        return [(f"Contribution needed ({body['probability']:.0%} chance)", amount)]
+    if tool == "model_sensitivity":
+        lo, hi = body["p_hold_goal_range"]
+        return [("Lowest chance across models", f"{lo:.1%}"), ("Highest chance across models", f"{hi:.1%}")]
+    return []
+
+
+def inputs_line(result: dict) -> str:
+    """What was calculated, in words, so a misread question is visible at a glance."""
+    call = result["call"]
+    if "weights" not in call:
+        return ""
+    weights = {k: float(v) for k, v in call["weights"].items()}
+    cash = 1 - sum(weights.values())
+    mix = [f"{w:.4g}% {name}" for name, w in ((k, 100 * v) for k, v in weights.items())]
+    parts = [", ".join(mix + ([f"{100 * cash:.4g}% cash"] if cash > 1e-6 else []))]
+    if call.get("initial_amount"):
+        parts.append(f"{_money(call['initial_amount'])} to start")
+    if "contribution" in call:
+        parts.append(f"{_money(call['contribution'])} a {_EVERY[call.get('frequency', 'M')]}")
+    parts.append(f"{call['horizon_years']:g} years")
+    if call.get("goal"):
+        parts.append(f"goal {_money(call['goal'])}")
+    for field, name in (("annual_fee", "yearly fee"), ("contribution_growth", "contribution growth")):
+        if call.get(field):
+            parts.append(f"{100 * call[field]:.4g}% {name}")
+    for name, changes in call.get("variants", {}).items():
+        parts.append(f"{name}: " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in changes.items()))
+    return " · ".join(parts)
