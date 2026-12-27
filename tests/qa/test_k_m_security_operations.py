@@ -317,13 +317,13 @@ def test_m03_every_page_renders_from_a_cold_start_within_a_bound(monkeypatch):
         at, seconds = timed(lambda p=path: render(p, monkeypatch))
         assert not at.exception, path.name
         slow[path.stem] = seconds
-    assert len(slow) == 9 and max(slow.values()) < 60, slow
+    assert len(slow) == 10 and max(slow.values()) < 60, slow
 
 
-def test_m04_router_registers_nine_pages_and_stable_urls():
+def test_m04_router_registers_ten_pages_and_stable_urls():
     source = (APP / "main.py").read_text()
     pages = re.findall(r'st\.Page\("views/(\w+)\.py"', source)
-    assert len(pages) == 9 == len(set(pages))  # the file stem is the URL path, so stems must be unique
+    assert len(pages) == 10 == len(set(pages))  # the file stem is the URL path, so stems must be unique
     assert sorted(pages) == sorted(p.stem for p in VIEWS)
 
 

@@ -29,8 +29,8 @@ def page(name):
     return APP / "views" / f"{name}.py"
 
 
-def test_there_are_nine_pages_and_the_router_lists_them_all():
-    assert len(PAGES) == 9  # the Investment Lab was added to the original eight
+def test_there_are_ten_pages_and_the_router_lists_them_all():
+    assert len(PAGES) == 10  # nine public pages, plus Ask Quant Lab on a private copy
     router = (APP / "main.py").read_text()
     for p in PAGES:
         assert f"views/{p.name}" in router

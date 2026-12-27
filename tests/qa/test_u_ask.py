@@ -385,3 +385,177 @@ def test_u25_no_argument_a_model_can_invent_raises(loaded, change):
 def test_u26_no_shape_of_tool_call_raises(loaded, request_):
     model = Script({"role": "assistant", "tool_calls": [request_]}, say("ok"))
     assert assistant.ask(QUESTION, [], loaded, chat=model).stopped is None
+
+
+# ----------------------------------------------------------------- the page
+
+
+class Local(Wire):
+    """Ollama as the page meets it: lists its models, then gives scripted replies to questions."""
+
+    def __init__(self, *replies, models=READY):
+        super().__init__(*({"message": r} if isinstance(r, dict) else r for r in replies))
+        self.models, self.asked = models, []
+
+    def http_open(self, req):
+        if req.full_url.endswith("/api/chat"):
+            self.asked.append(json.loads(req.data)["messages"])
+            return super().http_open(req)
+        kept, self.replies = self.replies, [self.models]
+        try:
+            return super().http_open(req)
+        finally:
+            self.replies = kept
+
+
+@pytest.fixture
+def page(monkeypatch):
+    pytest.importorskip("streamlit")
+    from fixtures.app import render, view
+
+    monkeypatch.delenv("QUANTLAB_PUBLIC_DEMO", raising=False)
+    monkeypatch.delenv("QUANTLAB_ASSISTANT_MODEL", raising=False)
+
+    def open_page(*replies, **options):
+        local = Local(*(replies or (say("ok"),)), **options)
+        monkeypatch.setattr(ollama, "_opener", lambda: ollama.build_opener(local))
+        at = render(view("ask"), monkeypatch, p_syn_tick="SYN1, SYN2")
+        assert not at.exception
+        return at, local
+
+    return open_page
+
+
+def ask_on(at, question=QUESTION):
+    at.chat_input[0].set_value(question).run()
+    assert not at.exception
+    return at
+
+
+def test_u27_the_page_says_how_to_fix_a_missing_ollama_or_model(page, monkeypatch):
+    from fixtures.app import texts
+
+    monkeypatch.setattr(Local, "http_open", lambda self, req: (_ for _ in ()).throw(ConnectionRefusedError()))
+    at, _ = page()
+    assert not at.error and "Ollama is not running" in texts(at) and not at.chat_input
+    monkeypatch.undo()
+    at, _ = page(models={"models": []})
+    assert "ollama pull qwen3.5:9b" in texts(at) and not at.chat_input
+    monkeypatch.setenv("QUANTLAB_ASSISTANT_MODEL", "gemma4:cloud")
+    at, _ = page()
+    assert "cloud" in texts(at) and not at.chat_input
+
+
+def test_u28_an_answer_shows_figures_inputs_words_and_the_calculation(page):
+    from fixtures.app import metrics, texts
+
+    at, _ = page(call("project_plan", **PLAN), say("About a 14.6% chance of touching $100,000, in a simulation."))
+    ask_on(at)
+    assert metrics(at) == {r"Reaches \$100,000": "14.6%", r"Ends above \$100,000": "11.7%", "Median outcome": "$74,737"}
+    seen = texts(at)
+    assert r"chance of touching \$100,000" in seen and "60% SYN1, 40% SYN2" in seen
+    assert r"\$500 a month for 10 years, 60/40" in seen  # the question, still on screen
+    assert "Show the calculation" in [e.label for e in at.expander]
+    shown = json.loads(at.json[0].value)
+    assert shown["tool"] == "project_plan" and len(shown["result_hash"]) >= 12 and shown["provenance"]
+    assert not any("did not calculate" in w.value for w in at.warning)
+
+
+def test_u29_a_made_up_number_is_named_in_a_warning(page):
+    at, _ = page(call("project_plan", **PLAN), say("You will have $999,999."))
+    warned = [w.value for w in ask_on(at).warning if "did not calculate" in w.value]
+    assert len(warned) == 1 and r"\$999,999" in warned[0]
+
+
+def test_u30_changing_the_data_keeps_old_answers_labelled_and_out_of_new_ones(page):
+    from fixtures.app import texts
+
+    at, local = page(call("project_plan", **PLAN), say("There is a 14.6% chance."), say("There is a 14.6% chance."))
+    ask_on(at)
+    label = next(c.value for c in at.caption if c.value.startswith("Data:"))
+    assert "SYN1, SYN2" in label
+    at.text_input(key="p_syn_tick").set_value("SYN3, SYN4").run()
+    assert label in [c.value for c in at.caption]
+    ask_on(at, "And now?")
+    sent = json.dumps(local.asked[-1])
+    assert "SYN3, SYN4" in sent and "14.6%" not in sent and "$500 a month" in sent
+    # the old figure is no evidence for the new data
+    assert [w.value for w in at.warning if "did not calculate" in w.value and "14.6%" in w.value]
+    assert label in [c.value for c in at.caption] and "There is a 14.6% chance." in texts(at)
+
+
+def test_u31_a_failure_shows_its_reason_and_keeps_the_question(page):
+    from fixtures.app import metrics, texts
+
+    at, _ = page(call("project_plan", **PLAN), {"role": "assistant", "content": ""})
+    ask_on(at)
+    assert "The model gave no answer." in texts(at) and r"\$500 a month" in texts(at)
+    assert metrics(at)["Median outcome"] == "$74,737"  # the calculation itself is still good
+
+
+def test_u32_model_text_reaches_the_page_only_as_safe_text(page):
+    from fixtures.app import texts
+
+    at, _ = page(say('<script>x</script> ![a](https://evil.example/?q=secret) "$5 to $6"'))
+    seen = texts(ask_on(at, "<b>hi</b>"))
+    assert "evil.example" not in seen and "<script>" not in seen.replace(r"\<", "") and r"\<b\>hi" in seen
+
+
+def menu(monkeypatch):
+    """The page files the running entry point puts in its menu."""
+    import streamlit as st
+    from fixtures.app import APP
+    from streamlit.testing.v1 import AppTest
+
+    found = []
+
+    class Nothing:
+        def run(self): ...
+
+    def navigation(groups):
+        found.extend(p for pages in groups.values() for p in pages)
+        return Nothing()
+
+    monkeypatch.setattr(st, "navigation", navigation)
+    monkeypatch.setattr(st, "Page", lambda path, **kwargs: path)
+    at = AppTest.from_file(str(APP / "main.py"), default_timeout=60).run()
+    assert not at.exception
+    return found
+
+
+def test_u33_the_public_site_has_no_ask_page(page, monkeypatch):
+    assert len(menu(monkeypatch)) == 10
+    monkeypatch.setenv("QUANTLAB_PUBLIC_DEMO", "1")
+    public = menu(monkeypatch)
+    assert len(public) == 9 and "views/ask.py" not in public
+
+
+def test_u34_the_page_refuses_to_work_on_the_public_site_even_if_reached(monkeypatch):
+    pytest.importorskip("streamlit")
+    from fixtures.app import render, view
+
+    monkeypatch.setenv("QUANTLAB_PUBLIC_DEMO", "1")
+    contacted = []
+    monkeypatch.setattr(ollama, "_opener", lambda: contacted.append(1))
+    at = render(view("ask"), monkeypatch)
+    assert not at.exception and not at.chat_input and contacted == []
+
+
+# ----------------------------------------------------------------- the real-model evaluation
+
+
+def test_u35_the_evaluation_scores_right_and_wrong_answers(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "tools"))
+    import ask_eval
+
+    assert len(ask_eval.CASES) == 12 and len({c.question for c in ask_eval.CASES}) == 12
+    first, unclear = ask_eval.CASES[0], next(c for c in ask_eval.CASES if c.reply == "asks")
+    right = ask_eval.run(first, chat=Script(call("project_plan", **PLAN), say("14.6%, in a simulation.")))
+    assert right.passed and right.unverified == []
+    wrong_mix = Script(call("project_plan", **{**PLAN, "weights": {"SYN1": 1.0}}), say("Done."))
+    assert not ask_eval.run(first, chat=wrong_mix).passed
+    assert not ask_eval.run(first, chat=Script(say("Probably 50%."))).passed
+    assert ask_eval.run(unclear, chat=Script(say("Which investments?"))).passed
+    assert not ask_eval.run(unclear, chat=Script(call("project_plan", **PLAN), say("Is that right?"))).passed
