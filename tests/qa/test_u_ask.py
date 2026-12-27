@@ -6,6 +6,7 @@ not exist on the public site. Every test uses a scripted stand-in for the model.
 """
 
 import email.message
+import http.client
 import io
 import json
 import threading
@@ -70,7 +71,7 @@ EVIDENCE = [{"p_reach": 0.146, "median": 74736.797, "worst": -0.2643, "weights":
     ("from 2005 to 2024", []), ("SYN1 did better", []), ("no numbers here", []), ("0.146", []), ("15 percent", []),
     ("a 16% chance", ["16%"]), ("a median of $80,000", ["$80,000"]), ("$100,000", ["$100,000"]),
     ("a fifteen percent chance", ["fifteen percent"]), ("Two hundred thousand dollars", ["Two hundred thousand dollars"]),
-    ("1 in 7", ["1", "7"]), ("$75.2k", ["$75.2k"]), ("$1.2M", ["$1.2M"]), ("9822", ["9822"]),
+    ("1 in 7", ["1 in 7"]), ("$75.2k", ["$75.2k"]), ("$1.2M", ["$1.2M"]), ("9822", ["9822"]),
     ("16% and then 16% again", ["16%"]), ("a 60/40 mix", ["40"]),
 ])  # fmt: skip
 def test_u03_only_numbers_quant_lab_computed_pass(text, bad):
@@ -559,3 +560,150 @@ def test_u35_the_evaluation_scores_right_and_wrong_answers(monkeypatch):
     assert not ask_eval.run(first, chat=Script(say("Probably 50%."))).passed
     assert ask_eval.run(unclear, chat=Script(say("Which investments?"))).passed
     assert not ask_eval.run(unclear, chat=Script(call("project_plan", **PLAN), say("Is that right?"))).passed
+
+
+@pytest.mark.parametrize("piece", ["one ", "one-", "1", "1,111", ",111", "60/40/", "www.", "\\", "9 ", "$", "2024-01-", "0", "chance is ", "a 5% ", "risk "])
+def test_u36_a_rambling_reply_cannot_freeze_the_page(ui, piece):
+    """A small model can repeat itself without end; checking and showing that must stay instant."""
+    import time
+
+    text = "1" + piece * (assistant.MAX_ANSWER // len(piece))
+    started = time.perf_counter()
+    unverified(text, [text])
+    ui.safe_text(text)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_u37_an_endless_reply_is_cut_short_and_says_so(loaded):
+    answer = assistant.ask("hi", [], loaded, chat=Script(say("word " * 100_000)))
+    assert len(answer.text) <= assistant.MAX_ANSWER and "cut short" in answer.stopped
+
+
+# ----------------------------------------------------------------- found by the independent review
+
+
+@pytest.fixture(scope="module")
+def plan_result():
+    return tools.project_plan(dataset="synthetic", **PLAN)
+
+
+@pytest.mark.parametrize("text, bad", [
+    ("There is a 100% chance you reach $100,000, with 0% risk of loss.", ["100%", "0%"]),
+    ("You have a 60% chance.", ["60%"]), ("The chance of reaching $100,000 is about 40%.", ["40%"]),
+    ("It works in 100% of simulations.", ["100%"]), ("You are 100% certain to make it.", ["100%"]),
+    ("one in five", ["one in five"]), ("eight out of ten", ["eight out of ten"]), ("1 in 10", ["1 in 10"]),
+    ("half the time", ["half the time"]), ("half a million", ["half a million"]), ("three quarters of paths", ["three quarters of paths"]),
+    ("a fifty-fifty chance", ["fifty-fifty"]), ("a billion dollars", ["a billion"]),
+    ("$74bn", ["$74bn"]), ("$1.2bn", ["$1.2bn"]), ("$500 billion", ["$500 billion"]), ("grow 5x", ["5x"]),
+    ("5 times as much", ["5 times"]), ("it will double", ["double"]), ("80pct", ["80pct"]), ("a .35 chance", [".35"]),
+    ("8e4", ["8e4"]), ("$1" + "0" * 400, ["$1" + "0" * 400]), ("_80%_ or __80%__ or **80%**", ["80%"]),
+])  # fmt: skip
+def test_u38_invented_figures_are_caught_however_they_are_written(plan_result, text, bad):
+    evidence = [plan_result, "$500 a month for 10 years, 60% SYN1 and 40% SYN2. Chance of reaching $100k?"]
+    assert unverified(text, evidence) == bad
+
+
+@pytest.mark.parametrize("text", [
+    "1. The chance of touching $100,000 is 14.6%.\n2. The median is $74,737.",
+    "There is a 34.4% chance of a drawdown worse than 30%.", "In the worst 5% of cases you end near $50,051.",
+    "The 95% interval for that is 13.1% to 16.2%, or 13.1-16.2%.", "The 95th percentile is $112,395.",
+    "By year 8 the chance of having touched it is 0.6%.", "With 60% in SYN1 and 40% in SYN2 the chance is 14.6%.",
+    "A 10-year, **$500** a month plan in a 60/40 mix of SYN1/SYN2 with a 0% fee.",
+    "Out of 2,000 simulations, 11.7% ended above the goal.",
+])  # fmt: skip
+def test_u39_faithful_sentences_are_not_flagged(plan_result, text):
+    assert unverified(text, [plan_result, QUESTION]) == []
+
+
+def test_u40_a_chance_the_person_stated_may_be_repeated():
+    assert unverified("For a 75% chance you need more.", ["I want a 75% chance"]) == []
+    assert unverified("For a 75% chance you need more.", ["75% in SYN1"]) == ["75%"]
+
+
+def test_u41_old_figures_given_without_a_new_calculation_are_pointed_out(loaded, plan_result):
+    earlier = [{"role": "user", "content": QUESTION}, {"role": "assistant", "content": "14.6%.", "results": [plan_result]}]
+    reuse = Script(say("With $800 a month the chance of reaching $100,000 is 34.4%."))
+    answer = assistant.ask("And with $800 a month?", earlier, loaded, chat=reuse)
+    assert answer.unverified == [] and answer.reused
+    assert not assistant.ask("thanks", earlier, loaded, chat=Script(say("You asked about $500 a month."))).reused
+    again = Script(call("project_plan", **PLAN), say("14.6%, as before."))
+    assert not assistant.ask("again?", earlier, loaded, chat=again).reused
+
+
+def test_u42_the_page_shows_the_reuse_notice(page):
+    at, _ = page(call("project_plan", **PLAN), say("There is a 14.6% chance."), say("It is still 14.6%."))
+    ask_on(at)
+    assert not any("No new calculation" in w.value for w in at.warning)
+    ask_on(at, "And with $800 a month?")
+    assert any("No new calculation" in w.value for w in at.warning)
+
+
+def test_u43_a_goal_in_todays_money_is_compared_with_figures_in_todays_money(ui):
+    out = real("project_plan", goal=60_000.0, goal_in_todays_money=True)
+    rows = dict(ui.headlines(out))
+    want = out["result"]["summary"]["median_terminal_real"]
+    assert rows["Median outcome (today's money)"] == f"${want:,.0f}" and "Median outcome" not in rows
+    line = ui.inputs_line(out)
+    assert "goal $60,000 in today's money" in line and "2.5% yearly inflation" in line
+
+
+def test_u44_a_near_certain_chance_is_not_rounded_to_certain(ui):
+    needed = tools.contribution_needed(dataset="synthetic", weights=PLAN["weights"], goal=100_000.0, probability=0.75)
+    needed["result"]["probability"] = 0.995
+    assert ui.headlines(needed)[0][0] == "Contribution needed (99.5% chance)"
+
+
+def test_u45_a_change_cannot_take_the_original_plans_name(loaded):
+    model = Script(call("compare_plan_variants", **PLAN, variants={"base": {"contribution": 800}}), say("ok"))
+    assert assistant.ask(QUESTION, [], loaded, chat=model).results == []
+    assert "base" in json.loads(model.seen[-1]["messages"][-1]["content"])["error"]
+
+
+@pytest.mark.parametrize("reply", [
+    {"content": ["a"]}, {"content": {"a": 1}}, {"content": 5}, {"tool_calls": 5}, {"tool_calls": "x"}, {"tool_calls": {"a": 1}},
+])  # fmt: skip
+def test_u46_no_shape_of_reply_raises(loaded, reply):
+    assert assistant.ask("hi", [], loaded, chat=Script(reply)).stopped
+
+
+@pytest.mark.parametrize("failure", [
+    http.client.IncompleteRead(b"x"), http.client.BadStatusLine("x"), b"[" * 200_000,
+])  # fmt: skip
+def test_u47_broken_connections_are_plain_messages(wire, failure):
+    wire(READY, failure)
+    with pytest.raises(ollama.OllamaError):
+        ollama.chat("qwen3.5:9b", [], [], 5)
+
+
+def test_u48_a_busy_ollama_is_not_called_off(wire):
+    wire(TimeoutError())
+    assert ollama.status("qwen3.5:9b") == "busy"
+    with pytest.raises(ollama.OllamaError, match="busy"):
+        ollama.chat("qwen3.5:9b", [], [], 5)
+
+
+def test_u49_disguised_links_and_addresses_stay_plain(ui):
+    assert "&#58;" not in ui.safe_text("https&#58;//evil.example/x").replace(r"\&#58;", "")
+    assert "@" not in ui.safe_text("me@evil.example")
+
+
+def test_u50_the_evaluation_rejects_plausible_but_wrong_answers(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "tools"))
+    import ask_eval
+
+    def score(start, *replies):
+        case = next(c for c in ask_eval.CASES if c.question.startswith(start))
+        return ask_eval.run(case, chat=Script(*replies)).passed
+
+    lump = {"weights": {"SYN1": 1.0}, "initial_amount": 20_000, "contribution": 300, "horizon_years": 15}
+    assert score("I have $20,000", call("project_plan", **lump), say("See above."))
+    assert not score("I have $20,000", call("project_plan", **lump, annual_fee=0.03), say("See above."))
+    assert not score("I have $20,000", call("project_plan", **lump), say("You get $999,999."))
+    better = {**PLAN, "variants": {"$800": {"contribution": 800}}}
+    assert score("60/40", call("compare_plan_variants", **better), say("See above."))
+    assert not score("60/40", call("compare_plan_variants", **{**better, "contribution": 50}), say("See above."))
+    assert not score("What are the lim", call("methodology", topic="event_order"), say("See above."))
+    assert score("What are the lim", call("methodology", topic="limitations"), say("See above."))
+    assert not score("I can save", say("You will have $90,000. Anything else?"))

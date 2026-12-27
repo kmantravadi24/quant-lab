@@ -16,6 +16,7 @@ data = load_data()
 model = assistant.model_name()
 problem = {
     "not_running": "Ollama is not running. Open the Ollama app, then reload this page.",
+    "busy": "Ollama is busy or short of memory. Close other apps, then reload this page.",
     "model_missing": f"The model {model} is not installed. Run `ollama pull {model}` in a terminal, "
     "then reload this page.",
     "cloud_model": f"{model} runs in Ollama's cloud, so your questions would leave this computer. "
@@ -37,6 +38,8 @@ def show_answer(answer: assistant.Answer, label: str) -> None:
     if answer.unverified:
         st.warning("Quant Lab did not calculate these numbers, so do not rely on them: "
                    + safe_text(", ".join(answer.unverified)))  # fmt: skip
+    if answer.reused:
+        st.warning("No new calculation was run for this answer. Its figures come from earlier ones.")
     if answer.stopped:
         st.warning(safe_text(answer.stopped))
     st.caption(label)

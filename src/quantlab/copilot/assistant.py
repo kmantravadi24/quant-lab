@@ -20,6 +20,7 @@ DEFAULT_MODEL = "qwen3.5:9b"
 MAX_CALLS = 4
 MAX_SECONDS = 180.0
 MAX_HISTORY = 12  # messages
+MAX_ANSWER = 6_000  # characters; the instructions ask for under 120 words
 
 INSTRUCTIONS = """You are the assistant inside Quant Lab. You answer questions about savings plans \
 by calling its tools and explaining the results in plain English, in under 120 words.
@@ -134,6 +135,7 @@ class Answer:
     results: list[dict] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
     stopped: str | None = None
+    reused: bool = False  # quotes figures from earlier answers without a new calculation
 
 
 def model_name() -> str:
@@ -159,6 +161,8 @@ def _run(request) -> dict:
         return _refuse(f"{name} does not take {extra}")
     if missing := [k for k in schema["required"] if k not in arguments]:
         return _refuse(f"Missing {missing}. If the person has not said, ask them.")
+    if "base" in (arguments.get("variants") or ()):
+        return _refuse('"base" is the original plan. Give the change another name.')
     if name != "methodology":
         arguments["dataset"] = "session"
     try:
@@ -224,14 +228,13 @@ def ask(
             reply = chat(model_name(), messages, offered, remaining)
         except ollama.OllamaError as exc:
             return stop(str(exc))
-        requests = reply.get("tool_calls") or []
-        if not requests:
+        content, requests = reply.get("content"), reply.get("tool_calls")
+        content = content if isinstance(content, str) else ""
+        if not isinstance(requests, list) or not requests:
             break
         if not offered:
             return stop(f"Stopped after {MAX_CALLS} calculations without an answer.")
-        messages.append(
-            {"role": "assistant", "content": reply.get("content") or "", "tool_calls": requests}
-        )
+        messages.append({"role": "assistant", "content": content, "tool_calls": requests})
         for request in requests:
             if calls < MAX_CALLS:
                 with tools.session_dataset(data):
@@ -248,9 +251,13 @@ def ask(
             messages.append(
                 {"role": "tool", "tool_name": str(name), "content": _for_model(outcome)}
             )
-    text = (reply.get("content") or "").strip()
+    text = content.strip()
     if not text:
         return stop("The model gave no answer.")
-    said = [m["content"] for m in history if m["role"] == "user"]
+    cut = "The answer was cut short." if len(text) > MAX_ANSWER else None
+    text = text[:MAX_ANSWER]
+    said = [question, data.tickers, [m["content"] for m in history if m["role"] == "user"]]
     earlier = [r for m in history for r in m.get("results", [])]
-    return Answer(text, results, unverified(text, [question, said, earlier, results]), None)
+    wrong = unverified(text, [said, earlier, results])
+    reused = not results and bool(set(unverified(text, said)) - set(wrong))
+    return Answer(text, results, wrong, cut, reused)

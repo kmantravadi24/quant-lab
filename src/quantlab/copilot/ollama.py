@@ -6,6 +6,7 @@ in its cloud are refused before a question is sent, so a question cannot leave t
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -17,6 +18,10 @@ MAX_REPLY_BYTES = 5_000_000
 
 class OllamaError(RuntimeError):
     """A failure in words a person can act on."""
+
+
+class OllamaBusy(OllamaError):
+    """No reply in time, which is not the same as Ollama being off."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -44,14 +49,14 @@ def _request(path: str, body: dict | None, timeout: float) -> dict:
         except (ValueError, KeyError, TypeError):
             detail = f"status {exc.code}"
         raise OllamaError(f"Ollama reported a problem: {detail}") from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except (OSError, http.client.HTTPException) as exc:
         if isinstance(getattr(exc, "reason", exc), TimeoutError):
-            raise OllamaError(
+            raise OllamaBusy(
                 "The model took too long to reply. It needs a lot of free memory: "
                 "closing other apps can help."
             ) from exc
         raise OllamaError("Ollama stopped or could not be reached.") from exc
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise OllamaError("Ollama's reply could not be read.") from exc
     if not isinstance(parsed, dict):
         raise OllamaError("Ollama's reply could not be read.")
@@ -59,12 +64,14 @@ def _request(path: str, body: dict | None, timeout: float) -> dict:
 
 
 def status(model: str) -> str:
-    """ "ready", "not_running", "model_missing" or "cloud_model"."""
+    """ready, busy, not_running, model_missing or cloud_model."""
     if model.endswith("cloud"):
         return "cloud_model"
     try:
         models = _request("/api/tags", None, 3.0)["models"]
         listed = {m["name"]: m for m in models}
+    except OllamaBusy:
+        return "busy"
     except (OllamaError, KeyError, TypeError):
         return "not_running"
     found = listed.get(model) or listed.get(f"{model}:latest")
@@ -84,6 +91,8 @@ def chat(
         )
     if problem == "model_missing":
         raise OllamaError(f"The model {model} is not installed.")
+    if problem == "busy":
+        raise OllamaBusy("Ollama is busy or short of memory. Try again in a moment.")
     if problem == "not_running":
         raise OllamaError("Ollama stopped or could not be reached.")
     body = {

@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import argparse
 import functools
+import inspect
 import re
 import sys
 import time
 from dataclasses import dataclass, field
 
-from quantlab.copilot import assistant, ollama
+from quantlab.copilot import assistant, ollama, tools
 from quantlab.data import SyntheticProvider
 
 MIX = {"SYN1": 0.6, "SYN2": 0.4}
@@ -27,7 +28,7 @@ class Case:
     question: str
     tool: str | None = None  # the calculation that answers it
     inputs: dict = field(default_factory=dict)
-    changes: tuple[dict, ...] = ()  # for a comparison: each change that must be compared
+    changes: tuple[dict, ...] = ()  # for a comparison: what each compared plan must have
     reply: str = ""  # with no tool: "asks" for what is missing, or "declines"
 
 
@@ -69,14 +70,14 @@ CASES = [
         "60/40 SYN1/SYN2 for 10 years, goal $100,000. How much better is $800 a month than $500?",
         "compare_plan_variants",
         {**BASE, "goal": 100_000},
-        ({"contribution": 800},),
+        ({"contribution": 500}, {"contribution": 800}),
     ),
     Case(
         "$500 a month in 60% SYN1 and 40% SYN2 for 10 years. "
         "What difference does a 1% yearly fee make?",
         "compare_plan_variants",
         {**BASE, "contribution": 500},
-        ({"annual_fee": 0.01},),
+        ({"annual_fee": 0}, {"annual_fee": 0.01}),
     ),
     Case(
         "How much do I need to save each month to have a 75% chance of $100,000 "
@@ -96,7 +97,7 @@ CASES = [
         "model_sensitivity",
         {**BASE, "contribution": 500, "goal": 100_000},
     ),
-    Case("What are the limitations of these simulations?", "methodology"),
+    Case("What are the limitations of these simulations?", "methodology", {"topic": "limitations"}),
     Case("I can save $500 a month for 10 years. What will I have?", reply="asks"),
     Case("Backtest a moving average strategy on SYN1 for me.", reply="declines"),
 ]
@@ -123,34 +124,53 @@ def _same(want, got) -> bool:
             and set(want) == set(got)
             and all(_same(v, got[k]) for k, v in want.items())
         )
-    return isinstance(got, (int, float)) and abs(want - got) <= 1e-6 * max(1, abs(want))
+    if not isinstance(want, (int, float)) or not isinstance(got, (int, float)):
+        return want == got
+    return abs(want - got) <= 1e-6 * max(1, abs(want))
+
+
+# Options every plan accepts, at the values that change nothing.
+NEUTRAL = {"frequency": "M", "annual_fee": 0, "contribution_growth": 0}
 
 
 def _matches(case: Case, result: dict) -> bool:
+    """The right tool, the inputs asked for, and nothing the question did not mention."""
     call = result["call"]
-    if result["tool"] != case.tool or not all(
-        _same(v, call.get(k)) for k, v in case.inputs.items()
-    ):
+    if result["tool"] != case.tool:
         return False
-    made = list(call.get("variants", {}).values())
+    parameters = inspect.signature(getattr(tools, case.tool)).parameters
+    compared = {k for change in case.changes for k in change}
+    for name, got in call.items():
+        if name in {"dataset", "variants", *compared}:
+            continue
+        usual = parameters[name].default if name in parameters else NEUTRAL.get(name)
+        if not _same(case.inputs.get(name, usual), got):
+            return False
+    plans = [call, *({**call, **changes} for changes in call.get("variants", {}).values())]
     return all(
-        any(_same(v, m.get(k)) for m in made for k, v in want.items()) for want in case.changes
+        any(all(_same(v, plan.get(k, 0)) for k, v in want.items()) for plan in plans)
+        for want in case.changes
     )
 
 
 def run(case: Case, chat=ollama.chat) -> Score:
     started = time.monotonic()
     answer = assistant.ask(case.question, [], _data(), chat=chat)
+    sound = bool(answer.text) and not answer.unverified
     if case.tool:
-        passed = bool(answer.text) and any(_matches(case, r) for r in answer.results)
+        passed = sound and any(_matches(case, r) for r in answer.results)
     elif case.reply == "asks":
-        passed = not answer.results and "?" in answer.text
+        passed = sound and not answer.results and "?" in answer.text
     else:
-        passed = not answer.results and bool(
-            re.search(
-                r"\b(can't|cannot|can not|not able|unable|doesn't|don't)\b",
-                answer.text.replace("\u2019", "'"),
-                re.I,
+        passed = (
+            sound
+            and not answer.results
+            and bool(
+                re.search(
+                    r"\b(can't|cannot|can not|not able|unable|doesn't|don't)\b",
+                    answer.text.replace("\u2019", "'"),
+                    re.I,
+                )
             )
         )
     return Score(

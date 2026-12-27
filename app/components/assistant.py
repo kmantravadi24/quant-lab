@@ -14,8 +14,8 @@ def safe_text(text: str) -> str:
     Without this an answer could load a picture from the internet, and "$500 to $100k" would be
     typeset as a formula.
     """
-    text = _WEB.sub("(web address removed)", text).replace("`", "'")
-    return re.sub(r"([\\<>\[\]$])", r"\\\1", text)
+    text = _WEB.sub("(web address removed)", text).replace("`", "'").replace("@", " at ")
+    return re.sub(r"([\\<>\[\]$&])", r"\\\1", text)
 
 
 def _money(value: float | None) -> str:
@@ -39,7 +39,10 @@ def headlines(result: dict) -> list[tuple[str, str]]:
     tool, body = result["tool"], result["result"]
     if tool == "project_plan":
         s = body["summary"]
-        rows = [*_goal(s), ("Median outcome", _money(s["median_terminal"]))]
+        # A goal in today's money next to a median in future money would look contradictory.
+        real = "_real" if (s.get("goal") or {}).get("real") else ""
+        note = " (today's money)" if real else ""
+        rows = [*_goal(s), (f"Median outcome{note}", _money(s[f"median_terminal{real}"]))]
         if not s.get("goal"):
             rows += [("Weak case (5th percentile)", _money(s["p5_terminal"])),
                      ("Strong case (95th percentile)", _money(s["p95_terminal"]))]  # fmt: skip
@@ -55,7 +58,7 @@ def headlines(result: dict) -> list[tuple[str, str]]:
         found = body["simulated"]
         every = _EVERY[result["call"].get("frequency", "M")]
         amount = f"{_money(found['contribution'])} a {every}" if found["bracketed"] else "Not found"
-        return [(f"Contribution needed ({body['probability']:.0%} chance)", amount)]
+        return [(f"Contribution needed ({100 * body['probability']:.4g}% chance)", amount)]
     if tool == "model_sensitivity":
         lo, hi = body["p_hold_goal_range"]
         return [("Lowest chance across models", f"{lo:.1%}"), ("Highest chance across models", f"{hi:.1%}")]
@@ -77,7 +80,10 @@ def inputs_line(result: dict) -> str:
         parts.append(f"{_money(call['contribution'])} a {_EVERY[call.get('frequency', 'M')]}")
     parts.append(f"{call['horizon_years']:g} years")
     if call.get("goal"):
-        parts.append(f"goal {_money(call['goal'])}")
+        real = call.get("goal_in_todays_money")
+        parts.append(f"goal {_money(call['goal'])}" + (" in today's money" if real else ""))
+        if real:
+            parts.append(f"{100 * result['result']['plan']['inflation']:.4g}% yearly inflation")
     for field, name in (("annual_fee", "yearly fee"), ("contribution_growth", "contribution growth")):
         if call.get(field):
             parts.append(f"{100 * call[field]:.4g}% {name}")

@@ -117,13 +117,13 @@ the dataset loaded in the sidebar.
 
 | Risk | Control |
 |---|---|
-| Made-up numbers | Headline figures are drawn from the tool result, not the model's text. Every number in the text is compared with the results and the question; any that does not match is named in a warning. |
+| Made-up numbers | Headline figures are drawn from the tool result, not the model's text. The numbers in the text are compared with the results and the question, and any that does not match is named in a warning. A stated chance must match a calculated chance, not just any percentage. An answer that reuses earlier figures without a new calculation says so. |
 | Questions leaving the computer | One constant address, `127.0.0.1:11434`; proxies and redirects are not followed; models Ollama runs in its cloud are refused. |
 | Unsafe output | Links, images, HTML and formulas in the model's text are shown as plain text. |
 | Runaway work | 4 calculations and 3 minutes per question. |
 | Consequential actions | None. The model cannot choose the data, download, save or run anything. |
 
-**What it cannot do.** The number check does not catch a wrong explanation of a right number, or a
+**What it cannot do.** The number check can miss unusual wording, and it does not catch a wrong explanation of a right number, or a
 number that is right but describes something else, so read the "Calculated for" line under the
 figures. It covers savings plans only, not backtests, risk or stress tests.
 
