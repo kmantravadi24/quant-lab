@@ -5,11 +5,17 @@ reader being told, nothing leaves this computer, limits end every question, and 
 not exist on the public site. Every test uses a scripted stand-in for the model.
 """
 
+import email.message
+import io
+import json
 import threading
+import urllib.error
+import urllib.request
+import urllib.response
 
 import pytest
 
-from quantlab.copilot import tools
+from quantlab.copilot import assistant, ollama, tools
 from quantlab.copilot.numbers import unverified
 from quantlab.data import SyntheticProvider
 from quantlab.portfolio.compare import data_fingerprint
@@ -162,3 +168,220 @@ def test_u11_a_goal_beyond_the_search_is_not_shown_as_an_answer(ui):
     needed = tools.contribution_needed(dataset="synthetic", weights=PLAN["weights"], goal=100_000.0, probability=0.75)
     needed["result"]["simulated"]["bracketed"] = False
     assert ui.headlines(needed) == [("Contribution needed (75% chance)", "Not found")]
+
+
+# ----------------------------------------------------------------- the connection to Ollama
+
+READY = {"models": [{"name": "qwen3.5:9b", "capabilities": ["completion", "tools"]}]}
+
+
+class Wire(urllib.request.BaseHandler):
+    """Stands in for the network below urllib, so its real proxy and redirect handling runs."""
+
+    handler_order = 100
+
+    def __init__(self, *replies):
+        self.replies, self.requests = list(replies), []
+
+    def http_open(self, req):
+        self.requests.append(req)
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        code, headers, body = reply if isinstance(reply, tuple) else (200, {}, reply)
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        message = email.message.Message()
+        for key, value in headers.items():
+            message[key] = value
+        out = urllib.response.addinfourl(io.BytesIO(raw), message, req.full_url, code)
+        out.msg = "scripted"
+        return out
+
+
+@pytest.fixture
+def wire(monkeypatch):
+    def connect(*replies):
+        handler = Wire(*replies)
+        monkeypatch.setattr(ollama, "_opener", lambda: ollama.build_opener(handler))
+        return handler
+
+    return connect
+
+
+def test_u12_only_this_computer_is_contacted_whatever_the_environment_says(wire, monkeypatch):
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "OLLAMA_HOST"):
+        monkeypatch.setenv(name, "http://evil.example:8080")
+    seen = wire(READY, {"message": {"role": "assistant", "content": "hi"}})
+    assert ollama.chat("qwen3.5:9b", [], [], 5)["content"] == "hi"
+    assert {r.host for r in seen.requests} == {"127.0.0.1:11434"} and ollama.BASE == "http://127.0.0.1:11434"
+    body = json.loads(seen.requests[-1].data)
+    assert body["options"]["num_ctx"] == 16384 and body["stream"] is False
+
+
+def test_u13_redirects_are_refused(wire):
+    seen = wire((302, {"Location": "http://evil.example/"}, {}))
+    with pytest.raises(ollama.OllamaError):
+        ollama.chat("qwen3.5:9b", [], [], 5)
+    assert all(r.host == "127.0.0.1:11434" for r in seen.requests)
+
+
+def test_u14_status_names_the_problem(wire):
+    wire(READY)
+    assert ollama.status("qwen3.5:9b") == "ready" and ollama.status("other:1b") == "model_missing"
+    wire({"models": [{"name": "other:latest"}]})
+    assert ollama.status("other") == "ready"
+    wire(urllib.error.URLError(ConnectionRefusedError()))
+    assert ollama.status("qwen3.5:9b") == "not_running"
+    wire(b"<html>something else on this port")
+    assert ollama.status("qwen3.5:9b") == "not_running"
+
+
+@pytest.mark.parametrize("name, listed", [
+    ("gemma4:cloud", {"name": "gemma4:cloud"}), ("gemma4:31b-cloud", {"name": "gemma4:31b-cloud"}),
+    ("mine:latest", {"name": "mine:latest", "remote_host": "https://ollama.com"}),
+    ("mine:latest", {"name": "mine:latest", "remote_model": "gemma4"}),
+])  # fmt: skip
+def test_u15_cloud_models_never_receive_a_question(wire, name, listed):
+    seen = wire({"models": [listed]})
+    assert ollama.status(name) == "cloud_model"
+    with pytest.raises(ollama.OllamaError, match="cloud"):
+        ollama.chat(name, [{"role": "user", "content": "private"}], [], 5)
+    assert not any(r.full_url.endswith("/api/chat") for r in seen.requests)
+
+
+@pytest.mark.parametrize("reply, says", [
+    (TimeoutError(), "too long"), (urllib.error.URLError(TimeoutError()), "too long"),
+    (ConnectionResetError(), "stopped"), ((500, {}, {"error": "out of memory"}), "out of memory"),
+    (b"not json", "could not be read"), ({"unexpected": 1}, "could not be read"),
+])  # fmt: skip
+def test_u16_every_failure_is_a_plain_message(wire, reply, says):
+    wire(READY, reply)
+    with pytest.raises(ollama.OllamaError, match=says):
+        ollama.chat("qwen3.5:9b", [], [], 5)
+
+
+# ----------------------------------------------------------------- the question loop
+
+
+def call(name, **arguments):
+    return {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": arguments}}]}
+
+
+def say(text):
+    return {"role": "assistant", "content": text}
+
+
+class Script:
+    """A stand-in model: gives each reply in turn (the last one forever) and records what it saw."""
+
+    def __init__(self, *replies):
+        self.replies, self.seen = list(replies), []
+
+    def __call__(self, model, messages, tools, timeout):
+        self.seen.append({"messages": [dict(m) for m in messages], "tools": tools, "timeout": timeout})
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+SYN = {"SYN1": 0.6, "SYN2": 0.4}
+QUESTION = "$500 a month for 10 years, 60/40 SYN1/SYN2. Chance of reaching $100k?"
+
+
+@pytest.fixture(scope="module")
+def loaded():
+    return SyntheticProvider(seed=7).fetch(["SYN1", "SYN2"], "2005-01-01", "2024-12-31")
+
+
+def test_u17_an_answer_carries_the_same_result_as_calling_the_tool(loaded):
+    model = Script(call("project_plan", **PLAN), say("There is a 14.6% chance."))
+    answer = assistant.ask(QUESTION, [], loaded, chat=model)
+    with tools.session_dataset(loaded):
+        direct = tools.project_plan(dataset="session", **PLAN)
+    assert [r["result_hash"] for r in answer.results] == [direct["result_hash"]]
+    assert (answer.text, answer.unverified, answer.stopped) == ("There is a 14.6% chance.", [], None)
+    told = model.seen[-1]["messages"][-1]
+    assert told["role"] == "tool" and told["tool_name"] == "project_plan" and "0.146" in told["content"]
+
+
+def test_u18_a_made_up_number_is_reported(loaded):
+    answer = assistant.ask(QUESTION, [], loaded, chat=Script(call("project_plan", **PLAN), say("You will have $999,999.")))
+    assert answer.unverified == ["$999,999"]
+    assert assistant.ask("What will I have?", [], loaded, chat=Script(say("About $80,000."))).unverified == ["$80,000"]
+
+
+def test_u19_a_reply_without_a_tool_is_passed_on(loaded):
+    answer = assistant.ask("hi", [], loaded, chat=Script(say("Which mix would you like?")))
+    assert answer.text == "Which mix would you like?" and answer.results == [] and answer.stopped is None
+
+
+@pytest.mark.parametrize("bad, reason", [
+    (call("delete_files", path="/"), "no tool named"), (call("validation_results"), "no tool named"),
+    (call("project_plan", **PLAN, dataset="frozen"), "dataset"), (call("project_plan", **PLAN, paths=5000), "paths"),
+    (call("project_plan", weights=SYN, horizon_years=10), "contribution"),
+    (call("project_plan", **{**PLAN, "weights": {"TSLA": 1.0}}), "not in the dataset"),
+    (call("project_plan", **{**PLAN, "contribution": None}), "contribution"),
+    ({"role": "assistant", "tool_calls": [{"function": {"name": "project_plan", "arguments": "oops"}}]}, "arguments"),
+    ({"role": "assistant", "tool_calls": [{"nonsense": 1}]}, "no tool named"),
+])  # fmt: skip
+def test_u20_bad_calls_are_refused_and_the_model_is_told_why(loaded, bad, reason):
+    model = Script(bad, say("Sorry."))
+    answer = assistant.ask(QUESTION, [], loaded, chat=model)
+    told = json.loads(model.seen[-1]["messages"][-1]["content"])
+    assert answer.results == [] and told["ok"] is False and reason in told["error"]
+
+
+def test_u21_endless_tool_calls_end_at_the_limit(loaded):
+    model = Script(call("project_plan", **PLAN))
+    answer = assistant.ask(QUESTION, [], loaded, chat=model)
+    assert len(answer.results) == 4 and "4 calculations" in answer.stopped
+    assert model.seen[-1]["tools"] == []  # the last turn asks for an answer, not another calculation
+    many = call("project_plan", **PLAN)
+    many["tool_calls"] *= 9
+    assert len(assistant.ask(QUESTION, [], loaded, chat=Script(many, say("ok"))).results) == 4
+
+
+def test_u22_time_runs_out_between_and_during_replies(loaded):
+    ticks = iter([0.0, 1.0, 170.0, 181.0, 200.0])
+    model = Script(call("project_plan", **PLAN))
+    answer = assistant.ask(QUESTION, [], loaded, chat=model, clock=lambda: next(ticks))
+    assert "3 minutes" in answer.stopped and [round(s["timeout"]) for s in model.seen] == [179, 10]
+
+
+def test_u23_a_failure_midway_keeps_the_calculation(loaded):
+    model = Script(call("project_plan", **PLAN), ollama.OllamaError("Ollama stopped."))
+    answer = assistant.ask(QUESTION, [], loaded, chat=model)
+    assert answer.stopped == "Ollama stopped." and len(answer.results) == 1
+    assert assistant.ask("hi", [], loaded, chat=Script(say("  "))).stopped
+
+
+def test_u24_the_model_is_told_the_rules_the_tickers_and_the_conversation(loaded):
+    model = Script(say("ok"))
+    earlier = [{"role": "user", "content": "I have $700 a month"}, {"role": "assistant", "content": "Noted.", "results": []}]
+    answer = assistant.ask("and now?", earlier, loaded, chat=model)
+    first = model.seen[0]["messages"]
+    assert first[0]["role"] == "system" and "SYN1, SYN2" in first[0]["content"]
+    assert first[1:] == [{"role": "user", "content": "I have $700 a month"}, {"role": "assistant", "content": "Noted."},
+                         {"role": "user", "content": "and now?"}]  # fmt: skip
+    assert answer.stopped is None
+    assert assistant.ask("so?", earlier, loaded, chat=Script(say("You said $700."))).unverified == []
+    offered = {t["function"]["name"]: t["function"]["parameters"] for t in model.seen[0]["tools"]}
+    assert set(offered) == {"project_plan", "compare_plan_variants", "contribution_needed", "model_sensitivity", "methodology"}
+    assert not {"dataset", "seed", "paths"} & {p for schema in offered.values() for p in schema["properties"]}
+
+
+@pytest.mark.parametrize("change", [
+    {"weights": [0.6, 0.4]}, {"weights": {"SYN1": "lots"}}, {"weights": {"SYN1": None}}, {"contribution": "abc"},
+    {"contribution": -5}, {"contribution": 1e308}, {"horizon_years": 10**400}, {"horizon_years": 0}, {"horizon_years": "10"},
+    {"goal": "x"}, {"goal": -1}, {"frequency": ["M"]}, {"annual_fee": {}}, {"initial_amount": True},
+])  # fmt: skip
+def test_u25_no_argument_a_model_can_invent_raises(loaded, change):
+    model = Script(call("project_plan", **{**PLAN, **change}), say("ok"))
+    assert assistant.ask(QUESTION, [], loaded, chat=model).stopped is None
+
+
+@pytest.mark.parametrize("request_", [None, "x", {"function": None}, {"function": {"name": ["a"]}}, {"function": {"name": {}}}])
+def test_u26_no_shape_of_tool_call_raises(loaded, request_):
+    model = Script({"role": "assistant", "tool_calls": [request_]}, say("ok"))
+    assert assistant.ask(QUESTION, [], loaded, chat=model).stopped is None
