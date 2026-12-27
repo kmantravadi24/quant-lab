@@ -3,6 +3,7 @@
 > **What the hosted app is.** The Streamlit dashboard, including the Investment Lab's
 > Future Wealth mode. The **Quant Research Copilot is not a web feature**: it is an MCP server
 > for Claude Code or Claude Desktop, run locally from a checkout (`docs/copilot.md`).
+> The **Ask Quant Lab** page is also local only: `QUANTLAB_PUBLIC_DEMO` removes it.
 
 **Not deployed.** This document records what was verified and the exact steps
 to deploy once the owner approves.
@@ -29,7 +30,9 @@ to deploy once the owner approves.
      shared, ephemeral server file any visitor could fill);
    - the data sources are synthetic data and the visitor's own CSV files only. Live
      Yahoo Finance data is not offered, because Yahoo's terms permit personal use and
-     grant no redistribution, and a public server would be relaying it.
+     grant no redistribution, and a public server would be relaying it;
+   - the Ask Quant Lab page is not in the menu and its address does not work. It needs a
+     model running on the same computer.
 6. Optionally set `QUANTLAB_CACHE_DIR` to a persistent, writable folder for the
    live-data cache (default `.data_cache/` next to the app). If the folder cannot
    be written the app serves the verified data it has and never contacts Yahoo.

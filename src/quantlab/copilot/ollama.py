@@ -46,7 +46,10 @@ def _request(path: str, body: dict | None, timeout: float) -> dict:
         raise OllamaError(f"Ollama reported a problem: {detail}") from exc
     except (urllib.error.URLError, OSError) as exc:
         if isinstance(getattr(exc, "reason", exc), TimeoutError):
-            raise OllamaError("The model took too long to reply.") from exc
+            raise OllamaError(
+                "The model took too long to reply. It needs a lot of free memory: "
+                "closing other apps can help."
+            ) from exc
         raise OllamaError("Ollama stopped or could not be reached.") from exc
     except ValueError as exc:
         raise OllamaError("Ollama's reply could not be read.") from exc

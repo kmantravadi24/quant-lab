@@ -250,7 +250,7 @@ def test_u15_cloud_models_never_receive_a_question(wire, name, listed):
 
 
 @pytest.mark.parametrize("reply, says", [
-    (TimeoutError(), "too long"), (urllib.error.URLError(TimeoutError()), "too long"),
+    (TimeoutError(), "too long.*memory"), (urllib.error.URLError(TimeoutError()), "too long.*memory"),
     (ConnectionResetError(), "stopped"), ((500, {}, {"error": "out of memory"}), "out of memory"),
     (b"not json", "could not be read"), ({"unexpected": 1}, "could not be read"),
 ])  # fmt: skip

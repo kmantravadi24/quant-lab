@@ -185,7 +185,8 @@ def main() -> int:
         )
     times = sorted(s.seconds for s in scores)
     print(
-        f"\nScore {sum(s.passed for s in scores)}/12, median {times[6]:.0f}s, slowest {times[-1]:.0f}s, "
+        f"\nScore {sum(s.passed for s in scores)}/12, median {times[6]:.0f}s, "
+        f"slowest {times[-1]:.0f}s, "
         f"answers with flagged numbers {sum(bool(s.unverified) for s in scores)}"
     )
     return 0

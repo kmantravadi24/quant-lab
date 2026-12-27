@@ -91,3 +91,41 @@ What is **not** tested automatically is the quality of the assistant's *prose*: 
 quotes faithfully and adds the caveats. That needs a model in the loop. The measurable check is
 simple: every number in an answer must appear in a tool result with the same `result_hash`.
 Anything else is a fabrication.
+
+## Ask Quant Lab
+
+A dashboard page that puts the same tools behind a question box, using an open model on your own
+computer instead of Claude. It is not on the public site.
+
+**Set up.** Install [Ollama](https://ollama.com), then:
+
+```bash
+ollama pull qwen3.5:9b
+```
+
+```bash
+streamlit run app/main.py --server.address localhost
+```
+
+`--server.address localhost` keeps the dashboard to this computer; without it, others on the same
+network can open it. The model is a 7.6 GB file that must fit in memory next to everything else
+that is open. `QUANTLAB_ASSISTANT_MODEL` selects another installed model that supports tools.
+
+**What it does.** The model picks one of five tools (`project_plan`, `compare_plan_variants`,
+`contribution_needed`, `model_sensitivity`, `methodology`) and explains the result. The tools use
+the dataset loaded in the sidebar.
+
+| Risk | Control |
+|---|---|
+| Made-up numbers | Headline figures are drawn from the tool result, not the model's text. Every number in the text is compared with the results and the question; any that does not match is named in a warning. |
+| Questions leaving the computer | One constant address, `127.0.0.1:11434`; proxies and redirects are not followed; models Ollama runs in its cloud are refused. |
+| Unsafe output | Links, images, HTML and formulas in the model's text are shown as plain text. |
+| Runaway work | 4 calculations and 3 minutes per question. |
+| Consequential actions | None. The model cannot choose the data, download, save or run anything. |
+
+**What it cannot do.** The number check does not catch a wrong explanation of a right number, or a
+number that is right but describes something else, so read the "Calculated for" line under the
+figures. It covers savings plans only, not backtests, risk or stress tests.
+
+**Tests.** `tests/qa/test_u_ask.py` uses a scripted model. `python tools/ask_eval.py` scores the
+real one on 12 questions; results are in [qa/ASK_QUANT_LAB.md](qa/ASK_QUANT_LAB.md).

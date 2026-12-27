@@ -26,6 +26,7 @@ claim in this repository is backed by a test or a reproducible record.
 | **Investment Lab** | Build up to three hypothetical portfolios (weights, cash, contributions, rebalancing, costs), compare them with simple benchmarks on one shared window, and see time- and money-weighted returns, drawdown, drift and risk; save and reload portfolio files |
 | **Future Wealth** | Inside the Investment Lab: a funded plan (starting amount, growing monthly contributions, allocation, rebalancing, costs, fees, cash yield, inflation) simulated forward month by month under four joint return models; goal probabilities (reach vs hold), required contributions, deposits vs growth, downside and crash scenarios, plan comparisons on common random numbers, model sensitivity, walk-forward validation and an append-only forecast record. Not a forecast; see [docs/forecasting.md](docs/forecasting.md) |
 | **Research Copilot** | Read-only MCP server (`python -m quantlab.copilot.server`, configured in `.mcp.json`) that lets Claude answer plan and model questions with the validated tools, with provenance and reproducible result hashes; see [docs/copilot.md](docs/copilot.md) |
+| **Ask Quant Lab** | Private copies only: ask about a savings plan in plain English. An open model running on your own computer (Ollama) picks the calculation and explains it; Quant Lab computes every figure and flags any number in the answer that it did not compute; see [docs/copilot.md](docs/copilot.md#ask-quant-lab) |
 | **Backtesting** | Signals at the close of day T fill at the open of T+1, with slippage and fees; long-only cash account; full trade ledger |
 | **Strategies** | Trend following (moving-average crossover), z-score mean reversion, cross-sectional momentum, buy and hold |
 | **Performance** | CAGR, volatility, Sharpe, Sortino, drawdown depth and length, Calmar, beta, alpha, tracking error, information ratio, turnover |
@@ -34,7 +35,7 @@ claim in this repository is backed by a test or a reproducible record.
 | **Validation** | Chronological splits, parameter and cost sensitivity, paired block-bootstrap intervals, trial counting, Bonferroni and Holm |
 | **Data freshness and refresh** | Exchange-calendar-aware detection of the last completed session; the provider is contacted only when a completed session is missing, with back-off, a manual refresh, atomic verified caching and honest outcome reporting |
 | **Reproducibility** | Experiment records with config hash, data checksums, package versions and git commit; `--verify` re-runs and compares |
-| **Dashboard** | Nine pages, four clearly labelled data sources, CSV / JSON / HTML exports |
+| **Dashboard** | Nine pages (ten with Ask Quant Lab), four clearly labelled data sources, CSV / JSON / HTML exports |
 
 ## Screenshots
 
@@ -246,7 +247,7 @@ rather than taken on trust.
 |---|---|
 | [docs/methodology.md](docs/methodology.md) | Every convention and formula |
 | [docs/forecasting.md](docs/forecasting.md) | Future Wealth: event order, return models, goal maths, validation, limitations |
-| [docs/copilot.md](docs/copilot.md) | Quant Research Copilot: read-only MCP tools for Claude, safety controls, evaluation |
+| [docs/copilot.md](docs/copilot.md) | Quant Research Copilot: read-only MCP tools for Claude, the local Ask Quant Lab page, safety controls, evaluation |
 | [docs/FUTURE_WEALTH_REPORT.md](docs/FUTURE_WEALTH_REPORT.md) | Future Wealth implementation, tests, validation results, performance, risks |
 | [docs/DATA.md](docs/DATA.md) | Data sources, rights, reproducibility manifest |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Hosting checklist |
