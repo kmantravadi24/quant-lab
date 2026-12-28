@@ -1,7 +1,7 @@
 """Ask Quant Lab: a question in plain English, answered by a model on this computer."""
 
 import streamlit as st
-from components.assistant import headlines, inputs_line, safe_text
+from components.assistant import headlines, inputs_line, safe_text, start_answer
 from components.common import header, load_data, public_demo
 
 from quantlab.copilot import assistant, ollama
@@ -13,15 +13,19 @@ if public_demo():
     st.stop()
 data = load_data()
 
+# One entry per question: what was asked, about which data, and the answer once there is one.
+turns = st.session_state.setdefault("ask_turns", [])
+working = any(turn["answer"] is None for turn in turns)
+
 model = assistant.model_name()
-problem = {
+problem = None if working else {
     "not_running": "Ollama is not running. Open the Ollama app, then reload this page.",
     "busy": "Ollama is busy or short of memory. Close other apps, then reload this page.",
     "model_missing": f"The model {model} is not installed. Run `ollama pull {model}` in a terminal, "
     "then reload this page.",
     "cloud_model": f"{model} runs in Ollama's cloud, so your questions would leave this computer. "
     "Set QUANTLAB_ASSISTANT_MODEL to a model that runs here.",
-}.get(ollama.status(model))
+}.get(ollama.status(model))  # fmt: skip
 
 
 def show_answer(answer: assistant.Answer, label: str) -> None:
@@ -49,13 +53,11 @@ def show_answer(answer: assistant.Answer, label: str) -> None:
                 st.json(result, expanded=1)
 
 
-# One entry per question: what was asked, about which data, and the answer once there is one.
-turns = st.session_state.setdefault("ask_turns", [])
 question = None if problem else st.chat_input("Ask about a savings plan", max_chars=2000)
 if question:
     meta = data.metadata
     turns.append({
-        "question": question, "data": data_fingerprint(data), "answer": None,
+        "question": question, "data": data, "fingerprint": data_fingerprint(data), "answer": None,
         "label": safe_text(f"Data: {st.session_state['p_source']}, {', '.join(data.tickers)}, "
                            f"{meta.start} to {meta.end}. A simulation, not a forecast or advice."),
     })  # fmt: skip
@@ -67,21 +69,22 @@ elif not turns:
                + safe_text(f"$500 a month for 10 years, all in {data.tickers[0]}. "
                            "What is the chance of reaching $100,000?"))  # fmt: skip
 
-for turn in turns:
+for i, turn in enumerate(turns):
     with st.chat_message("user"):
         st.markdown(safe_text(turn["question"]))
     with st.chat_message("assistant"):
-        if turn["answer"] is None and turn is turns[-1] and question:
-            history = []
-            for earlier in turns[:-1]:
-                history.append({"role": "user", "content": earlier["question"]})
-                # Figures for other prices would be wrong here, so only the question is kept.
-                if earlier["answer"] and earlier["answer"].text and earlier["data"] == turn["data"]:
-                    history.append({"role": "assistant", "content": earlier["answer"].text,
-                                    "results": earlier["answer"].results})  # fmt: skip
-            with st.spinner("Working on it. This can take a minute or two..."):
-                turn["answer"] = assistant.ask(question, history, data)
         if turn["answer"] is None:
-            st.caption("This question was interrupted. Ask it again.")
-        else:
-            show_answer(turn["answer"], turn["label"])
+            if "thread" not in turn:
+                history = []
+                for earlier in turns[:i]:
+                    history.append({"role": "user", "content": earlier["question"]})
+                    # Figures for other prices would be wrong here, so only the question is kept.
+                    if earlier["answer"].text and earlier["fingerprint"] == turn["fingerprint"]:
+                        history.append({"role": "assistant", "content": earlier["answer"].text,
+                                        "results": earlier["answer"].results})  # fmt: skip
+                start_answer(turn, history)
+            with st.spinner("Working on it. This can take a minute or two..."):
+                # Reading session_state is what lets Streamlit stop or rerun the page meanwhile.
+                while st.session_state["ask_turns"][i]["answer"] is None:
+                    turn["thread"].join(0.3)
+        show_answer(turn["answer"], turn["label"])

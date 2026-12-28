@@ -10,6 +10,7 @@ import http.client
 import io
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 import urllib.response
@@ -707,3 +708,128 @@ def test_u50_the_evaluation_rejects_plausible_but_wrong_answers(monkeypatch):
     assert not score("What are the lim", call("methodology", topic="event_order"), say("See above."))
     assert score("What are the lim", call("methodology", topic="limitations"), say("See above."))
     assert not score("I can save", say("You will have $90,000. Anything else?"))
+
+
+# ----------------------------------------------------------------- losing the connection mid-answer
+
+
+@pytest.fixture
+def slow_page(page, monkeypatch):
+    """The page with a model that answers only once ``gate`` is open, and ``drop``: a page run that
+    loses its connection while the model is working. Streamlit then asks the script to stop, which
+    the test harness does too. A run that ignores this holds the test until the gate times out."""
+    import streamlit.testing.v1.local_script_runner as harness
+
+    gate, working = threading.Event(), threading.Event()
+    real = Local.http_open
+
+    def http_open(self, req):
+        if req.full_url.endswith("/api/chat") and not gate.is_set():
+            working.set()
+            gate.wait(30)
+            working.clear()
+        return real(self, req)
+
+    monkeypatch.setattr(Local, "http_open", http_open)
+
+    def drop(act):
+        def lose_connection(runner, timeout):
+            until = time.monotonic() + 60
+            while not runner.events:  # until then the messages are those of the previous run
+                assert time.monotonic() < until
+                time.sleep(0.02)
+            time.sleep(0.05)
+            while not any("Working on it" in str(m) for m in runner.forward_msgs()):
+                assert time.monotonic() < until and not runner.script_stopped()
+                time.sleep(0.02)
+            assert working.wait(60)
+            runner.request_stop()
+            runner.join()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(harness, "require_widgets_deltas", lose_connection)
+            act.run()
+        assert working.is_set(), "the page did not let go until the model had finished"
+
+    yield page, gate, drop
+    gate.set()
+
+
+def test_u51_an_answer_survives_a_lost_connection(slow_page):
+    from fixtures.app import metrics, texts
+
+    page, gate, drop = slow_page
+    at, local = page(call("project_plan", **PLAN), say("There is a 14.6% chance."))
+    drop(at.chat_input[0].set_value(QUESTION))
+    drop(at)  # reconnects, and drops again
+    assert "interrupted" not in texts(at)
+    assert at.session_state["ask_turns"][0]["thread"].daemon  # Ctrl+C is not held up
+    gate.set()
+    at.run()
+    assert "There is a 14.6% chance." in texts(at) and metrics(at)["Median outcome"] == "$74,737"
+    assert len(local.asked) == 2  # one tool request and one answer: nothing was asked twice
+
+
+def test_u52_questions_asked_meanwhile_wait_their_turn_and_keep_their_own_data(slow_page):
+    page, gate, drop = slow_page
+    at, local = page(say("First."), say("Second."))
+    drop(at.chat_input[0].set_value("One?"))
+    drop(at.chat_input[0].set_value("Two?"))
+    drop(at.text_input(key="p_syn_tick").set_value("SYN3, SYN4"))
+    assert local.asked == []
+    gate.set()
+    at.run()
+    assert [t["answer"].text for t in at.session_state["ask_turns"]] == ["First.", "Second."]
+    first, second = local.asked
+    assert first[-1]["content"] == "One?" and second[-1]["content"] == "Two?"
+    assert "SYN1, SYN2" in second[0]["content"] and "SYN3" not in second[0]["content"]
+    assert "First." in [m["content"] for m in second]
+
+
+def test_u53_a_slow_ollama_is_not_reported_while_it_is_working_on_the_answer(slow_page, monkeypatch):
+    from fixtures.app import texts
+
+    page, gate, drop = slow_page
+    at, _ = page(say("Done."))
+    drop(at.chat_input[0].set_value("One?"))
+    with monkeypatch.context() as patch:
+        patch.setattr(ollama, "status", lambda model: "busy")
+        drop(at)
+        assert "Ollama is busy" not in texts(at) and at.chat_input
+    gate.set()
+    assert "Done." in texts(at.run())
+
+
+def test_u54_an_unexpected_failure_is_reported_once_and_the_page_still_works(page, monkeypatch):
+    from fixtures.app import texts
+
+    at, _ = page(say("Fine now."))
+    tried = []
+
+    def broken(*args):
+        tried.append(1)
+        raise RuntimeError("private detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(assistant, "ask", broken)
+        ask_on(at)
+        at.run()
+    assert len(tried) == 1 and "Something went wrong" in texts(at) and "private detail" not in texts(at)
+    assert "Fine now." in texts(ask_on(at, "Again?"))
+
+
+def test_u55_a_question_that_could_not_start_is_tried_again(page, monkeypatch):
+    from fixtures.app import texts
+
+    class NoThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    at, _ = page(say("Fine now."))
+    from components import assistant as component  # the page has put app/ on the path
+
+    with monkeypatch.context() as patch:
+        patch.setattr(component, "threading", type("Out", (), {"Thread": NoThread}))
+        at.chat_input[0].set_value("One?").run()
+    assert at.exception
+    assert "Fine now." in texts(at.run()) and not at.exception

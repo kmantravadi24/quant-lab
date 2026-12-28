@@ -1,11 +1,42 @@
-"""Ask Quant Lab: how an answer is shown. Figures come from tool results, never from the model."""
+"""Ask Quant Lab: how an answer is worked out and shown.
+
+Figures come from tool results, never from the model.
+"""
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
+
+from quantlab.copilot import assistant
 
 _WEB = re.compile(r"(?:https?:|ftp:|www\.)\S*", re.I)
 _EVERY = {"M": "month", "Q": "quarter", "A": "year"}
+
+
+def start_answer(turn: dict, history: list[dict]) -> None:
+    """Work out ``turn["answer"]`` in a thread of its own.
+
+    Streamlit stops and reruns a page whenever its connection drops. The thread carries on, and
+    the rerun finds it, or its answer, in ``turn``.
+    """
+    question, data = turn["question"], turn["data"]
+
+    def work() -> None:
+        try:
+            answer = assistant.ask(question, history, data)
+        except Exception:
+            logging.getLogger(__name__).exception("Ask Quant Lab could not answer")
+            answer = assistant.Answer(
+                "", stopped="Something went wrong. The terminal running Quant Lab has the details."
+            )
+        turn["answer"] = answer
+
+    thread = threading.Thread(target=work, daemon=True)  # a daemon never delays Ctrl+C
+    thread.start()
+    turn["thread"] = thread  # only once it runs, so a failed start is tried again
+    del turn["data"]
 
 
 def safe_text(text: str) -> str:

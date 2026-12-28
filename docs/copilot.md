@@ -121,6 +121,7 @@ the dataset loaded in the sidebar.
 | Questions leaving the computer | One constant address, `127.0.0.1:11434`; proxies and redirects are not followed; models Ollama runs in its cloud are refused. |
 | Unsafe output | Links, images, HTML and formulas in the model's text are shown as plain text. |
 | Runaway work | 4 calculations and 3 minutes per question. |
+| Losing an answer | The question runs apart from the page, so a dropped connection or a click elsewhere does not lose it. Streamlit forgets a page that stays disconnected for more than 2 minutes, or is reloaded, and its questions with it. |
 | Consequential actions | None. The model cannot choose the data, download, save or run anything. |
 
 **What it cannot do.** The number check can miss unusual wording, and it does not catch a wrong explanation of a right number, or a
